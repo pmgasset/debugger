@@ -1,0 +1,157 @@
+#!/bin/bash
+# Debug script for rvi-probe installation issues
+# Run this on your GL.iNet X3000 to diagnose the problem
+
+set -euo pipefail
+
+echo "=== RVI-Probe Installation Diagnostics ==="
+echo "Date: $(date)"
+echo "Host: $(hostname)"
+echo ""
+
+# Basic system info
+echo "=== System Information ==="
+echo "Board: $(cat /tmp/sysinfo/board_name 2>/dev/null || echo 'unknown')"
+echo "Model: $(cat /tmp/sysinfo/model 2>/dev/null || echo 'unknown')"
+echo "Architecture: $(uname -m)"
+if command -v opkg >/dev/null 2>&1; then
+  echo "OpenWrt Architecture: $(opkg print-architecture 2>/dev/null | tail -n1 | awk '{print $2}' || echo 'unknown')"
+fi
+echo ""
+
+# Network connectivity
+echo "=== Network Connectivity ==="
+if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1; then
+  echo "✅ Internet connectivity: OK"
+else
+  echo "❌ Internet connectivity: FAILED"
+fi
+
+if ping -c1 -W2 r2.rvinternethelp.com >/dev/null 2>&1; then
+  echo "✅ RVI server reachable: OK"
+else
+  echo "❌ RVI server reachable: FAILED"
+fi
+echo ""
+
+# Package manager status
+echo "=== Package Manager Status ==="
+echo "OPKG version: $(opkg --version 2>/dev/null || echo 'not found')"
+
+if [ -f /etc/opkg/customfeeds.conf ]; then
+  echo "Custom feeds configured:"
+  cat /etc/opkg/customfeeds.conf
+else
+  echo "No custom feeds configured"
+fi
+echo ""
+
+# Check current package lists
+echo "=== Package Lists Status ==="
+if [ -d /var/opkg-lists ]; then
+  echo "Package lists directory: /var/opkg-lists"
+  ls -la /var/opkg-lists/ | head -5
+else
+  echo "No package lists found"
+fi
+
+if [ -d /tmp/opkg-lists ]; then
+  echo "Temp package lists: /tmp/opkg-lists"
+  ls -la /tmp/opkg-lists/ | head -5
+fi
+echo ""
+
+# Test package feed accessibility
+echo "=== Package Feed Accessibility ==="
+ARCH=$(opkg print-architecture 2>/dev/null | tail -n1 | awk '{print $2}' || echo 'all')
+echo "Using architecture: $ARCH"
+
+for test_arch in "$ARCH" "all" "aarch64_cortex-a53"; do
+  echo -n "Testing $test_arch: "
+  PACKAGES_URL="https://r2.rvinternethelp.com/openwrt/23.05/${test_arch}/Packages"
+  if curl -fsSL --connect-timeout 5 --max-time 10 "$PACKAGES_URL" >/dev/null 2>&1; then
+    echo "✅ Accessible"
+    
+    # Check if rvi-probe is in the index
+    if curl -fsSL --connect-timeout 5 "$PACKAGES_URL" 2>/dev/null | grep -q "Package: rvi-probe"; then
+      echo "  ✅ rvi-probe found in index"
+      
+      # Get the package info
+      echo "  📦 Package details:"
+      curl -fsSL --connect-timeout 5 "$PACKAGES_URL" 2>/dev/null | \
+        awk '/^Package: rvi-probe/,/^$/ {print "    " $0}'
+    else
+      echo "  ❌ rvi-probe NOT found in index"
+    fi
+  else
+    echo "❌ Not accessible"
+  fi
+  echo ""
+done
+
+# Test direct package download
+echo "=== Direct Package Download Test ==="
+for test_arch in "$ARCH" "all" "aarch64_cortex-a53"; do
+  echo -n "Testing IPK download ($test_arch): "
+  IPK_URL="https://r2.rvinternethelp.com/openwrt/23.05/${test_arch}/rvi-probe_0.5.0-1_${test_arch}.ipk"
+  
+  if curl -fsSL --connect-timeout 5 --max-time 10 -I "$IPK_URL" 2>/dev/null | head -1 | grep -q "200 OK"; then
+    echo "✅ Available"
+    
+    # Get file size and try to download
+    SIZE=$(curl -fsSL --connect-timeout 5 -I "$IPK_URL" 2>/dev/null | grep -i content-length | cut -d' ' -f2 | tr -d '\r')
+    echo "  📏 Size: ${SIZE:-unknown} bytes"
+    
+    # Test partial download to verify integrity
+    echo -n "  🔍 Integrity check: "
+    TMP_FILE="/tmp/test-rvi-probe.ipk"
+    if curl -fsSL --connect-timeout 5 --max-time 15 "$IPK_URL" -o "$TMP_FILE" 2>/dev/null; then
+      if [ -s "$TMP_FILE" ]; then
+        ACTUAL_SIZE=$(stat -c%s "$TMP_FILE" 2>/dev/null || echo 0)
+        MD5=$(md5sum "$TMP_FILE" 2>/dev/null | cut -d' ' -f1 || echo 'unknown')
+        echo "✅ Downloaded successfully (${ACTUAL_SIZE} bytes, MD5: ${MD5:0:8}...)"
+        rm -f "$TMP_FILE"
+        break  # Found a working package
+      else
+        echo "❌ Downloaded file is empty"
+      fi
+    else
+      echo "❌ Download failed"
+    fi
+    rm -f "$TMP_FILE"
+  else
+    echo "❌ Not available"
+  fi
+  echo ""
+done
+
+# Check existing installation
+echo "=== Current Installation Status ==="
+if opkg list-installed | grep -q rvi-probe; then
+  echo "✅ rvi-probe is currently installed"
+  opkg list-installed rvi-probe
+  
+  echo "📁 Installed files:"
+  opkg files rvi-probe 2>/dev/null | head -10
+else
+  echo "❌ rvi-probe is not installed"
+fi
+echo ""
+
+# Disk space check
+echo "=== Disk Space ==="
+df -h / /tmp /overlay 2>/dev/null || df -h /
+echo ""
+
+# Memory check
+echo "=== Memory Status ==="
+free -m 2>/dev/null || cat /proc/meminfo | grep -E "(MemTotal|MemFree|MemAvailable)"
+echo ""
+
+echo "=== Recommended Actions ==="
+echo "1. Clear package cache: rm -rf /tmp/opkg-lists/*"
+echo "2. Update package lists: opkg update"
+echo "3. Try direct install: curl -fsSL https://r2.rvinternethelp.com/openwrt/23.05/all/rvi-probe_0.5.0-1_all.ipk -o /tmp/rvi-probe.ipk && opkg install /tmp/rvi-probe.ipk"
+echo "4. If still failing, check https://github.com/[your-repo]/issues for updates"
+echo ""
+echo "=== End Diagnostics ==="
